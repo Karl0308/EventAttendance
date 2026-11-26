@@ -1029,10 +1029,68 @@ let renewalInFlight: Promise<Renewal> | undefined;
  * new renewal rather than being answered by a stale settled one.
  */
 function renewSession(): Promise<Renewal> {
-  renewalInFlight ??= runRenewal().finally(() => {
+  renewalInFlight ??= renewUnderTabLock().finally(() => {
     renewalInFlight = undefined;
   });
   return renewalInFlight;
+}
+
+/**
+ * The Web Lock that serialises renewals across every tab of this origin.
+ *
+ * The in-flight cell above is per tab, but `eams_rt` is shared by all of them, and rotation is
+ * single-use: two tabs presenting the same cookie at once make the loser a replay, which revokes the
+ * family and signs the user out everywhere (D-107). The lock makes the second tab *wait*, then present
+ * the cookie the first one just rotated.
+ */
+const RENEWAL_LOCK_NAME = "eams-session-renewal";
+
+/**
+ * `undefined` where the browser has no Web Locks (old Safari, non-secure contexts, Node). Some
+ * environments (happy-dom) expose the property as `null` rather than omitting it; that is the same
+ * "unsupported", not a refusal, so it must not reach `request` and log a spurious warning.
+ */
+function renewalLocks(): LockManager | undefined {
+  const navigatorRef: Navigator | undefined = globalThis.navigator;
+  const locks: LockManager | null | undefined = navigatorRef?.locks;
+  return locks ?? undefined;
+}
+
+/**
+ * `runRenewal` under the cross-tab lock, or on its own where there is no lock manager.
+ *
+ * The wait is bounded: whoever holds the lock is inside `runRenewal`, whose only network call carries
+ * `REQUEST_TIMEOUT_MS`, and the lock is released when it settles. `runRenewal` only rejects if a
+ * session listener throws inside `beginSession`/`endSession`.
+ *
+ * Two different rejections reach the `catch`, told apart by `started`:
+ * - **Before the callback ran** — the lock manager refused (e.g. a sandboxed origin). Nothing was
+ *   presented, so it is logged and the per-tab behaviour runs, which is what this code did before the
+ *   lock existed.
+ * - **After it began** — the cookie may already have been presented and rotated. Renewing again outside
+ *   the lock would be the double-present the lock exists to prevent, so there is no fallback. It is
+ *   logged loudly and answered as `unreachable` rather than rethrown: `renewSession` callers (notably
+ *   `AuthProvider`'s un-awaited `restoreSession`) are written against an outcome, and a rejection there
+ *   would strand the app on its loading screen. `unreachable` leaves the session as it was.
+ */
+async function renewUnderTabLock(): Promise<Renewal> {
+  const locks = renewalLocks();
+  if (locks === undefined) return runRenewal();
+
+  let started = false;
+  try {
+    return await locks.request(RENEWAL_LOCK_NAME, { mode: "exclusive" }, () => {
+      started = true;
+      return runRenewal();
+    });
+  } catch (cause) {
+    if (started) {
+      console.error(`EAMS: ${RENEWAL_WHAT.toLowerCase()} failed inside the ${RENEWAL_LOCK_NAME} lock`, cause);
+      return "unreachable";
+    }
+    console.warn(`EAMS: the ${RENEWAL_LOCK_NAME} lock was refused; renewing without it`, cause);
+    return runRenewal();
+  }
 }
 
 async function runRenewal(): Promise<Renewal> {
@@ -1211,8 +1269,28 @@ async function signIn(email: string, password: string): Promise<AuthUser> {
  * visitor as "you were signed out".
  */
 async function restoreSession(): Promise<void> {
-  if ((await renewSession()) === "unreachable") endSession("never");
+  let outcome = await renewSession();
+
+  // Only `unreachable` is retried. `ended` is the server's definitive answer (401/403) and goes
+  // straight to the sign-in page; `renewed` is done. Reloading while the API restarts (a recycle, a
+  // deploy) is the case this covers: the cookie is fine, the server is just not answering yet.
+  for (const delayMs of RESTORE_RETRY_DELAYS_MS) {
+    if (outcome !== "unreachable") return;
+    await delay(delayMs);
+    outcome = await renewSession();
+  }
+
+  if (outcome === "unreachable") endSession("never");
 }
+
+/**
+ * The waits between startup renewal attempts: five attempts in all, 15 s of waiting in total. Each
+ * attempt is itself bounded by `REQUEST_TIMEOUT_MS` (see `sendAuth`), so the loading screen cannot be
+ * held longer than 5 x 15 s + 15 s even if the API accepts connections and never answers.
+ */
+export const RESTORE_RETRY_DELAYS_MS: readonly number[] = [1000, 2000, 4000, 8000];
+
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * `POST /auth/logout`, then the local session, in that order — and the local session goes either way.

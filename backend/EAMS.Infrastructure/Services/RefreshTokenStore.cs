@@ -101,35 +101,11 @@ internal sealed class RefreshTokenStore : IRefreshTokenStore
         if (isActive != true)
             return await BurnFamilyAsync(row, RefreshTokenOutcome.UserInactive, ct);
 
+        // Minted once, outside the retried unit, so every attempt writes the same successor id. That id
+        // is what lets a retry recognise its own committed swap (see SwapAsync) — a per-attempt id would
+        // make the first attempt's commit look like somebody else's.
         var successor = RefreshTokenValue.Issue();
-
-        // ------------------------------------------------------------------ the compare-and-swap
-        //
-        // This UPDATE is the serialization point of the whole design. Two concurrent redemptions of
-        // one token both filter on RevokedAt IS NULL, SQL Server admits exactly one of them, and the
-        // other affects zero rows — so "who won?" is decided by the database rather than by a
-        // read-then-write in this process, where both callers would have read a live row and both
-        // would have issued a successor.
-        var claimed = await _db.RefreshTokens
-            .Where(t => t.Id == tokenId && t.RevokedAt == null)
-            .ExecuteUpdateAsync(
-                s => s
-                    .SetProperty(t => t.RevokedAt, now)
-                    .SetProperty(t => t.ReplacedByTokenId, successor.TokenId),
-                ct);
-
-        if (claimed == 0)
-        {
-            // Lost the race. Indistinguishable from a stolen token being replayed — which is why it
-            // is treated as one: the legitimate client pays a re-login, the thief's chain dies.
-            return await BurnFamilyAsync(row, RefreshTokenOutcome.ReplayDetected, ct);
-        }
-
-        // Written after the swap, not inside a transaction with it, and the asymmetry is deliberate.
-        // The predecessor is already revoked, so a crash here leaves a family with no live token —
-        // the client logs in again. The opposite order would leave a window in which two live tokens
-        // share a family, which is the state replay detection exists to make impossible.
-        _db.RefreshTokens.Add(new RefreshToken
+        var successorRow = new RefreshToken
         {
             Id = successor.TokenId,
             UserId = row.UserId,
@@ -142,13 +118,109 @@ internal sealed class RefreshTokenStore : IRefreshTokenStore
             FamilyExpiresAt = row.FamilyExpiresAt,
             UserAgent = Truncate(userAgent, UserAgentMaxLength),
             IpAddress = Truncate(ipAddress, IpAddressMaxLength),
-        });
+        };
 
-        await _db.SaveChangesAsync(ct);
+        SwapResult swap;
+        try
+        {
+            // Through the execution strategy, because the production registration enables
+            // EnableRetryOnFailure and EF refuses a user-initiated transaction outside one.
+            swap = await _db.Database.CreateExecutionStrategy().ExecuteAsync(
+                token => SwapAsync(tokenId, successorRow, now, token), ct);
+        }
+        catch
+        {
+            // Whatever the attempt left in the tracker is either rolled back or of unknown fate; a later
+            // SaveChanges on this request's context must not insert it. Rethrown, never swallowed.
+            _db.Entry(successorRow).State = EntityState.Detached;
+            throw;
+        }
+
+        if (swap == SwapResult.Lost)
+        {
+            _db.Entry(successorRow).State = EntityState.Detached;
+
+            // Lost the race. Indistinguishable from a stolen token being replayed — which is why it
+            // is treated as one: the legitimate client pays a re-login, the thief's chain dies.
+            return await BurnFamilyAsync(row, RefreshTokenOutcome.ReplayDetected, ct);
+        }
+
+        // SwapAsync saved with acceptAllChangesOnSuccess: false so a rolled-back attempt left the
+        // successor Added for the retry; the swap is durable now, so the tracker may catch up.
+        _db.ChangeTracker.AcceptAllChanges();
 
         return new RefreshTokenRotation(
             RefreshTokenOutcome.Rotated, successor.Token, row.UserId, row.FamilyId,
             TokenExpiry(now, row.FamilyExpiresAt));
+    }
+
+    private enum SwapResult { Claimed, Lost }
+
+    /// <summary>
+    /// <b>One unit: revoke the presented token and insert its successor, in one transaction.</b> An abort
+    /// anywhere inside rolls both back, so the presented token is still live and the client's next refresh
+    /// simply succeeds — previously the revoke committed on its own and a failure before the insert left
+    /// the family with no live token at all.
+    ///
+    /// <para>
+    /// <b>The compare-and-swap is still the serialization point.</b> Two concurrent redemptions both filter
+    /// on <c>RevokedAt IS NULL</c>; the second blocks on the first's row lock until it commits, then
+    /// affects zero rows. Holding the insert in the same transaction changes nothing about who wins — it
+    /// only means no reader ever sees the revoke without the successor, or the successor without the revoke.
+    /// </para>
+    ///
+    /// <para>
+    /// <b>Retry safety — why an in-unit check and not <c>verifySucceeded</c>.</b> The strategy re-runs this
+    /// delegate after a transient fault, including one raised after the commit reached the server (a lost
+    /// acknowledgement). That retry's compare-and-swap affects zero rows — its own earlier commit revoked
+    /// the row — and without a check it would be reported as a replay and burn the family it just renewed.
+    /// So a zero-row swap asks one question before concluding anything: is the row already replaced by
+    /// <em>this call's</em> successor id? The id was minted by this call and has never left this process,
+    /// so a match proves this call's own attempt committed and cannot be produced by a replayed token —
+    /// there is no reuse leeway in it. The check sits here rather than in <c>verifySucceeded</c> because
+    /// here it runs after the UPDATE has waited out the row lock, so it can never read a commit that is
+    /// still in flight as "did not happen" — an answer <c>verifySucceeded</c>, running as a bare read
+    /// before the retry, would only give under locking read-committed. One mechanism, one code path.
+    /// </para>
+    /// </summary>
+    private async Task<SwapResult> SwapAsync(
+        Guid tokenId, RefreshToken successorRow, DateTime now, CancellationToken ct)
+    {
+        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+
+        var claimed = await _db.RefreshTokens
+            .Where(t => t.Id == tokenId && t.RevokedAt == null)
+            .ExecuteUpdateAsync(
+                s => s
+                    .SetProperty(t => t.RevokedAt, now)
+                    .SetProperty(t => t.ReplacedByTokenId, successorRow.Id),
+                ct);
+
+        if (claimed == 0)
+        {
+            var ownSwapCommitted = await _db.RefreshTokens.AsNoTracking()
+                .AnyAsync(t => t.Id == tokenId && t.ReplacedByTokenId == successorRow.Id, ct);
+
+            if (!ownSwapCommitted) return SwapResult.Lost; // disposal rolls back; nothing was written
+
+            _logger.LogInformation(
+                "Refresh token {TokenId} was already swapped for {SuccessorId} by an earlier attempt of " +
+                "this rotation whose commit acknowledgement was lost; the retry is reported as the success " +
+                "it was.",
+                tokenId, successorRow.Id);
+            return SwapResult.Claimed;
+        }
+
+        // A rolled-back earlier attempt leaves the row Added, so it is added only the first time.
+        if (_db.Entry(successorRow).State == EntityState.Detached)
+            _db.RefreshTokens.Add(successorRow);
+
+        // acceptAllChangesOnSuccess: false — if the commit below fails, the retry must still see the
+        // successor as Added and insert it again inside its own transaction.
+        await _db.SaveChangesAsync(acceptAllChangesOnSuccess: false, ct);
+        await transaction.CommitAsync(ct);
+
+        return SwapResult.Claimed;
     }
 
     public async Task<int> RevokeFamilyAsync(Guid familyId, CancellationToken ct = default)

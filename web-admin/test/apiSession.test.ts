@@ -27,7 +27,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-import { ApiError, api } from "../src/api";
+import { ApiError, RESTORE_RETRY_DELAYS_MS, api } from "../src/api";
 import { advise } from "../src/apiGuidance";
 import { accessToken, resetSessionForTests, sessionState } from "../src/authSession";
 import { setDeviceKey } from "../src/deviceKey";
@@ -154,6 +154,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.cookie = "eams_csrf=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT";
 });
@@ -373,10 +375,18 @@ describe("restoreSession", () => {
   });
 
   it("resolves the unknown state even when the API cannot be reached", async () => {
+    // An unreachable API is retried on RESTORE_RETRY_DELAYS_MS (D-107) before giving up, so the
+    // waits run on fake timers: the test spends the real schedule without sleeping through it.
+    vi.useFakeTimers();
+    vi.spyOn(console, "debug").mockImplementation(() => undefined);
     serve(() => Promise.reject(new TypeError("Failed to fetch")));
 
-    await api.restoreSession();
+    const done = api.restoreSession();
+    await vi.advanceTimersByTimeAsync(RESTORE_RETRY_DELAYS_MS.reduce((total, wait) => total + wait, 0));
+    await done;
 
+    // One attempt, then one more after each delay — and every one of them went unanswered.
+    expect(calls).toHaveLength(RESTORE_RETRY_DELAYS_MS.length + 1);
     // `never`, not `expired`: "we could not find out" must not greet a first-time visitor as "you
     // were signed out". What matters most is that it is no longer `unknown` — that would hold the
     // app on its loading screen for as long as the API stayed down.
