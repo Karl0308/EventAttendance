@@ -3550,6 +3550,71 @@ async function downloadClearanceCsv(
   return { blob, filename: match?.[1] ?? CLEARANCE_CSV_FALLBACK_FILENAME };
 }
 
+/**
+ * The budget for the two Live Attendance exports. A read's 15 s bounds how long a server may think;
+ * these answer with one file that holds every matching row (~21,500 on a closed all-campus event, a few
+ * MB, built whole on the server before it is sent), so the clock has to cover the bytes too, the same reasoning `UPLOAD_TIMEOUT_MS`
+ * gives for the other direction. The body read in `readCsvDownload` is held to this same signal.
+ */
+const EXPORT_TIMEOUT_MS = 120_000;
+
+const ATTENDANCE_CSV_FALLBACK_FILENAME = "EAMS-live-attendance.csv";
+const EVENT_SCANS_CSV_FALLBACK_FILENAME = "EAMS-unrecognised-scans.csv";
+
+/** One CSV `GET` through `send` (Bearer + 401 replay), read as a Blob and named. */
+async function readCsvDownload(
+  what: string,
+  path: string,
+  query: Record<string, string | undefined>,
+  fallbackFilename: string,
+): Promise<DownloadedFile> {
+  const res = await send(what, path, query, undefined, EXPORT_TIMEOUT_MS);
+  if (!res.ok) throw httpError(what, await readProblem(res), "read");
+
+  let blob: Blob;
+  try {
+    blob = await res.blob();
+  } catch (cause) {
+    if (isTimeout(cause)) throw timedOut(what, cause, "read", EXPORT_TIMEOUT_MS);
+    throw new ApiError(
+      "network", 0,
+      `Cannot reach the EAMS API at ${baseUrl} — ${what} was not completed; the connection was lost.`,
+      { shape: "read", cause });
+  }
+
+  const disposition = res.headers.get("Content-Disposition");
+  const match = disposition === null ? null : CONTENT_DISPOSITION_FILENAME.exec(disposition);
+  return { blob, filename: match?.[1] ?? fallbackFilename };
+}
+
+/**
+ * `GET /attendance/export.csv` — every row the Live Attendance grid's filters select, as one file.
+ * Takes the same `filters` the grid's own read takes and builds the query through the same
+ * `attendanceQuery`, so the file cannot be filtered differently from the screen; it sends no `page` or
+ * `pageSize` because the export is unpaged by design (a page walk skips or repeats rows as taps land).
+ */
+async function downloadAttendanceCsv(
+  eventId: string,
+  filters?: AttendanceFilters,
+): Promise<DownloadedFile> {
+  return readCsvDownload(
+    "GET /attendance/export.csv",
+    "/attendance/export.csv",
+    attendanceQuery(eventId, filters),
+    ATTENDANCE_CSV_FALLBACK_FILENAME,
+  );
+}
+
+/** `GET /events/{id}/scans/export.csv` — every unrecognised scan at the event, as one file. */
+async function downloadEventScansCsv(eventId: string): Promise<DownloadedFile> {
+  return readCsvDownload(
+    "GET /events/{id}/scans/export.csv",
+    `/events/${encodeURIComponent(eventId)}/scans/export.csv`,
+    {},
+    EVENT_SCANS_CSV_FALLBACK_FILENAME,
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // User management — §11 (UserWithRBAC.docx), administrators only
 // ---------------------------------------------------------------------------------------------
@@ -4818,6 +4883,8 @@ export const api = {
   exportStudentsCsv,
   clearanceReport,
   downloadClearanceCsv,
+  downloadAttendanceCsv,
+  downloadEventScansCsv,
   recordManualId,
   listManualIdEntries,
   listUsers,

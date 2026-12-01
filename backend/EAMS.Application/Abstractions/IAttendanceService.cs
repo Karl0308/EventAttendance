@@ -329,6 +329,21 @@ public interface IAttendanceService
         AttendanceListSearch? search = null, CancellationToken ct = default);
 
     /// <summary>
+    /// Every row <see cref="ListAsync"/> would return for one event and <paramref name="search"/>, across all
+    /// pages, in one query and the same order — the Live Attendance CSV export.
+    ///
+    /// <para>
+    /// <b>One query, never a page walk.</b> On an <c>Open</c> event taps keep arriving, and an offset walk
+    /// over a moving set skips or repeats rows; a single read is one consistent statement. The event's
+    /// existence and tenancy are the caller's to check first — an unknown id answers an empty list here.
+    /// A <see cref="AttendanceListSearch.CardUid"/> that normalizes to nothing throws
+    /// <see cref="ArgumentException"/>, exactly as on <see cref="ListAsync"/>.
+    /// </para>
+    /// </summary>
+    Task<IReadOnlyList<AttendanceDtoV2>> ListForExportAsync(
+        Guid eventId, AttendanceListSearch? search, CancellationToken ct = default);
+
+    /// <summary>
     /// The capture workflow, kept whole: resolve UID → validate the event window → idempotency
     /// check on <c>DeviceTapId</c> → upsert → compute Present/Late. Deliberately not decomposed
     /// behind a repository — the steps are one transaction's worth of decision-making.

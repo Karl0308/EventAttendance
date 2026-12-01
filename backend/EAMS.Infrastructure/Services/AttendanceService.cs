@@ -99,19 +99,44 @@ internal sealed class AttendanceService : IAttendanceService
         Guid? eventId, Guid? studentId, string? status, PageRequest page,
         AttendanceListSearch? search = null, CancellationToken ct = default)
     {
+        return ListFiltered(eventId, studentId, status, search).ToPageAsync(InListOrder, ToDtoV2, page, ct);
+    }
+
+    /// <inheritdoc cref="IAttendanceService.ListForExportAsync"/>
+    /// <remarks>
+    /// The same filter (<see cref="ListFiltered"/>) and the same order and joins (<see cref="InListOrder"/>)
+    /// as <see cref="ListAsync"/> — shared, not copied, so the file cannot describe a different set or
+    /// order than the grid it was exported from. No tracking: the rows are read once and written out.
+    /// </remarks>
+    public async Task<IReadOnlyList<AttendanceDtoV2>> ListForExportAsync(
+        Guid eventId, AttendanceListSearch? search, CancellationToken ct = default)
+    {
+        var rows = await InListOrder(ListFiltered(eventId, studentId: null, status: null, search).AsNoTracking())
+            .ToListAsync(ct);
+        return rows.Select(ToDtoV2).ToList();
+    }
+
+    /// <summary><c>GET /attendance</c>'s filter, and nothing else (no joins, no order).</summary>
+    private IQueryable<AttendanceRecord> ListFiltered(
+        Guid? eventId, Guid? studentId, string? status, AttendanceListSearch? search)
+    {
         var q = _db.AttendanceRecords.AsQueryable();
         if (eventId is not null) q = q.Where(a => a.EventId == eventId);
         if (studentId is not null) q = q.Where(a => a.StudentId == studentId);
         if (!string.IsNullOrWhiteSpace(status)) q = q.Where(a => a.Status == status);
         if (search is not null) q = ApplySearch(q, search);
-
-        return q.ToPageAsync(
-            ordered => ordered
-                .Include(a => a.Student)
-                .Include(a => a.Personnel)
-                .OrderByDescending(a => a.CheckInAt).ThenBy(a => a.Id),
-            ToDtoV2, page, ct);
+        return q;
     }
+
+    /// <summary>
+    /// <c>GET /attendance</c>'s total order — newest check-in first, then <c>Id</c> (see
+    /// <see cref="ListAsync"/>) — plus the two joins <see cref="ToDtoV2"/> reads.
+    /// </summary>
+    private static IQueryable<AttendanceRecord> InListOrder(IQueryable<AttendanceRecord> filtered) =>
+        filtered
+            .Include(a => a.Student)
+            .Include(a => a.Personnel)
+            .OrderByDescending(a => a.CheckInAt).ThenBy(a => a.Id);
 
     /// <summary>
     /// Narrows <paramref name="q"/> by Live Attendance's three text filters (QA Q7), AND-combined.

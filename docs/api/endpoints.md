@@ -3,7 +3,7 @@
 <!-- GENERATED FILE — DO NOT EDIT.
      Source: docs/api/openapi.json. Regenerate: node scripts/generate-endpoint-index.mjs --write -->
 
-**Generated from [`openapi.json`](openapi.json) — do not edit by hand.** 129 operations across 23 controllers, all mounted under `/api/v1`. Routes below are written relative to that mount.
+**Generated from [`openapi.json`](openapi.json) — do not edit by hand.** 133 operations across 23 controllers, all mounted under `/api/v1`. Routes below are written relative to that mount.
 
 This page is a **map, not a contract.** It exists so you can find an endpoint; payload shapes, field types and outcome tokens live in [`openapi.json`](openapi.json), which is what you generate a client from. Behaviour a schema cannot state — what your queue does with each outcome, the card-UID and clock rules — is in [`attendance-contract-handoff.md`](attendance-contract-handoff.md).
 
@@ -22,7 +22,7 @@ This page is a **map, not a contract.** It exists so you can find an endpoint; p
 - [EventClassifications](#eventclassifications) — 6
 - [EventManifest](#eventmanifest) — 2
 - [Permissions](#permissions) — 1
-- [Personnel](#personnel) — 8
+- [Personnel](#personnel) — 9
 - [PreRegistration](#preregistration) — 7
 - [Reports](#reports) — 7
 - [Roles](#roles) — 6
@@ -31,8 +31,8 @@ This page is a **map, not a contract.** It exists so you can find an endpoint; p
 - [StudentClassifications](#studentclassifications) — 3
 - [StudentGroups](#studentgroups) — 1
 - [Users](#users) — 6
-- [Attendance](#attendance) — 5
-- [Events](#events) — 19
+- [Attendance](#attendance) — 6
+- [Events](#events) — 21
 - [Students](#students) — 9
 
 ## Academic
@@ -152,6 +152,7 @@ This page is a **map, not a contract.** It exists so you can find an endpoint; p
 | `PUT` | `/personnel/{id}` | **Bearer** | `400` `404` `409` `503` | A full replacement of the record's fields. |
 | `GET` | `/personnel/export.csv` | **Bearer** | *none declared* | Every record matching the same filters as the list, as a CSV whose columns are exactly the ones `POST /personnel/import` reads, so an export round-trips through import. |
 | `POST` | `/personnel/import` | **Bearer** | `400` `503` | A bulk upsert keyed on `PersonnelNumber`. |
+| `POST` | `/personnel/migrate-from-students` | **Bearer** | `400` `409` `503` | `POST /personnel/migrate-from-students` (JJ, 2026-11-25) — moves live students whose trimmed number starts with `prefix` into Personnel: upsert by number, move the active card's UID, soft- delete the student. |
 | `GET` | `/personnel/organizations` | **Bearer** | *none declared* | The distinct, non-empty organizations in this school, ascending. |
 
 ## PreRegistration
@@ -236,6 +237,7 @@ This page is a **map, not a contract.** It exists so you can find an endpoint; p
 | Method | Route | Auth | Errors | What it does |
 |---|---|---|---|---|
 | `GET` | `/attendance` | **Bearer** | `400` | Recorded attendance rows, every filter optional. |
+| `GET` | `/attendance/export.csv` | **Bearer** | `400` `401` `403` `404` | The Live Attendance grid as a CSV: every row `GET /attendance` would list for this event and these filters, across all pages, in the same order. |
 | `GET` | `/attendance/live/{eventId}` | **Bearer** | `400` `404` `429` | The D-29 cursor-delta poll that stands in for §5/§6.4's SignalR hub. |
 | `POST` | `/attendance/manual` | **Bearer** | `400` `404` | The organizer override (Technical Plan §6.4). |
 | `POST` | `/attendance/tap` | **DeviceKey** | `400` `401` `403` `404` `429` | The core capture path (Technical Plan §6.4). |
@@ -260,8 +262,10 @@ This page is a **map, not a contract.** It exists so you can find an endpoint; p
 | `DELETE` | `/events/{id}/attendees/students/{studentId}` | **Bearer** | `404` `409` | Detach one individually-attached student from the event's audience. |
 | `GET` | `/events/{id}/roster` | **Bearer** | `404` | §6.3 `GET /events/{id}/roster` — expected versus actual, and the source of §12's Absentee Report. |
 | `GET` | `/events/{id}/scans` | **Bearer** | `401` `403` `404` | Scans at this event that resolved to no student. |
+| `GET` | `/events/{id}/scans/export.csv` | **Bearer** | `401` `403` `404` | The "Unrecognised scans" table as a CSV. |
 | `PATCH` | `/events/{id}/status` | **Bearer** | `400` `404` | §6.3 `PATCH /events/{id}/status` — Open / Close / Cancel. |
 | `GET` | `/events/{id}/summary` | **Bearer** | `404` | The §6.7/§12 Event Attendance Summary. |
+| `GET` | `/events/{id}/untapped` | **Bearer** | `400` `401` `403` `404` | The expected audience, students and personnel, who have no attendance row on this event yet: the manual-attendance picker's candidates. |
 | `POST` | `/events/audience/resolve` | **Bearer** | `400` | How many students a filter matches, who they are, and a preview (D-50/D-51). |
 | `GET` | `/events/personnel-picker` | **Bearer** | `401` `403` | The school's personnel, narrowed to what choosing someone for an event or a pre-registration needs. |
 

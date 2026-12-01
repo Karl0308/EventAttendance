@@ -1,6 +1,7 @@
 using System.ComponentModel.DataAnnotations;
 using EAMS.Api.Authentication;
 using EAMS.Api.Authorization;
+using EAMS.Api.Reports;
 using EAMS.Application.Abstractions;
 using EAMS.Application.Dtos;
 using EAMS.Domain;
@@ -285,6 +286,52 @@ public class EventsController : ControllerBase
     {
         var log = await _events.GetScanLogAsync(id, ct);
         return log is null ? NotFound() : Ok(log);
+    }
+
+    /// <summary>
+    /// <c>GET /events/{id}/scans/export.csv</c> - the "Unrecognised scans" table as a CSV.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>The same scans as <c>GET /events/{id}/scans</c></b>, from the same read, in its order (most
+    /// recent first), every one of them - the separate export the event page offers beside the attendance
+    /// one, under the same <c>events.read</c>. Bearer only.
+    /// </para>
+    ///
+    /// <para>
+    /// Columns: <c>Card, Scanned (PHT), Recorded (PHT), Outcome, Reason, Device said</c>. Times are
+    /// Philippine time (UTC+08:00), date and time to the second. Card serials are written as stored, leading
+    /// zeros included, in a quoted text cell. UTF-8 with a BOM, every cell quoted and formula-neutralised,
+    /// <c>Cache-Control: no-store</c>, named <c>EAMS-unrecognised-scans-{startDate}-{eventId}.csv</c>
+    /// (start date in Manila).
+    /// </para>
+    /// </remarks>
+    /// <param name="id">The event.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <response code="200">The CSV file, as an attachment. A header row alone when there were no such scans.</response>
+    /// <response code="401">No token, or an expired one.</response>
+    /// <response code="403">Signed in, but without <c>events.read</c>.</response>
+    /// <response code="404">No such event in this tenant.</response>
+    [HttpGet("{id:guid}/scans/export.csv")]
+    [Authorize(AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme, Policy = EamsPermissions.EventsRead)]
+    [HasPermissionNotEnforced(EamsPermissions.EventsRead)]
+    [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK, UnrecognisedScansCsv.ContentType)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> ScansExportCsv(Guid id, CancellationToken ct)
+    {
+        // The event first, for the file name; both reads check tenancy through the filtered set.
+        var ev = await _events.GetAsync(id, ct);
+        if (ev is null) return NotFound();
+
+        var log = await _events.GetScanLogAsync(id, ct);
+        if (log is null) return NotFound();
+
+        // It lists card serials and, on a refused personnel tap, who they belong to; no copy kept anywhere.
+        Response.Headers.CacheControl = "no-store";
+        return File(UnrecognisedScansCsv.Write(log), UnrecognisedScansCsv.ContentType,
+            UnrecognisedScansCsv.FileNameFor(ev));
     }
 
     /// <summary>

@@ -26,10 +26,14 @@ import EditIcon from "@mui/icons-material/Edit";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
 import EmailIcon from "@mui/icons-material/Email";
 import HowToRegIcon from "@mui/icons-material/HowToReg";
+import DownloadIcon from "@mui/icons-material/Download";
 import { api, describeApiError } from "../api";
+import type { DownloadedFile } from "../api";
+import { saveBlob } from "../sisImport";
 import { advise } from "../apiGuidance";
 import { useApiResource } from "../useApiResource";
 import { useApiMutation } from "../useApiMutation";
+import type { MutationOutcome } from "../useApiMutation";
 import { useDebounced } from "../useDebounced";
 import { useSignedInUser } from "../authContext";
 import { grants, PERMISSIONS } from "../permissions";
@@ -68,6 +72,7 @@ import { statusActionsFor, statusSettledText } from "../eventStatus";
 import type { StatusChange } from "../eventStatus";
 import { EVENT_STATUS } from "../types";
 import type {
+  AttendanceFilters,
   AttendanceRecord,
   AttendanceMode,
   AttendancePage,
@@ -363,6 +368,22 @@ const STUDENT_NAME_FILTER_MAX_LENGTH = 302;
  *  this is measured before normalization, on what was actually typed. */
 const CARD_UID_FILTER_MAX_LENGTH = 256;
 
+/**
+ * The filters the grid's read AND the CSV export send — one builder, so the file is filtered exactly as
+ * the screen is. Takes the *settled* values (debounced text, the select), never what is mid-typing.
+ */
+const appliedAttendanceFilters = (
+  studentNumber: string,
+  studentName: string,
+  cardUid: string,
+  personType: PersonTypeFilter,
+): AttendanceFilters => ({
+  studentNumber: studentNumber === "" ? undefined : studentNumber,
+  studentName: studentName === "" ? undefined : studentName,
+  cardUid: cardUid === "" ? undefined : cardUid,
+  personType: personTypeParam(personType),
+});
+
 const statusChipColor = (s: string) =>
   s === "Present" ? "success" : s === "Late" ? "warning" : s === "Excused" ? "info" : "error";
 
@@ -494,12 +515,7 @@ export default function EventDetail() {
       const requestedPage = paginationModel.page;
       const page = await api.listAttendancePage(
         id,
-        {
-          studentNumber: studentNumberQuery === "" ? undefined : studentNumberQuery,
-          studentName: studentNameQuery === "" ? undefined : studentNameQuery,
-          cardUid: cardUidQuery === "" ? undefined : cardUidQuery,
-          personType: personTypeParam(personTypeFilter),
-        },
+        appliedAttendanceFilters(studentNumberQuery, studentNameQuery, cardUidQuery, personTypeFilter),
         requestedPage + FIRST_PAGE,
         paginationModel.pageSize,
       );
@@ -667,6 +683,19 @@ export default function EventDetail() {
     panelMounted.current = detail.status === "ready" && detail.data.event !== undefined;
   });
 
+  /**
+   * The live-attendance export. Sends the grid's *applied* filters (the settled values above, not the
+   * text boxes), so the file matches the rows on screen. `useApiMutation` is the double-click guard;
+   * a failure is announced, never swallowed.
+   */
+  const exportAttendance = useApiMutation(() =>
+    api.downloadAttendanceCsv(
+      id,
+      appliedAttendanceFilters(studentNumberQuery, studentNameQuery, cardUidQuery, personTypeFilter),
+    ),
+  );
+  const exportScans = useApiMutation(() => api.downloadEventScansCsv(id));
+
   const [pickUid, setPickUid] = useState("");
   const [pickerSearch, setPickerSearch] = useState("");
   const pickerQuery = useDebounced(pickerSearch.trim(), FILTER_SETTLE_MS);
@@ -680,6 +709,19 @@ export default function EventDetail() {
   const announce = (next: Notice) => {
     setNotice(next);
     setAnnouncing(true);
+  };
+
+  /** Hands a finished export to the browser, or tells the operator why there is no file. */
+  const saveExport = (settled: MutationOutcome<DownloadedFile>) => {
+    if (settled.outcome === "succeeded") {
+      try {
+        saveBlob(settled.data.blob, settled.data.filename);
+      } catch (cause) {
+        announce({ severity: "error", text: describeApiError(cause) });
+      }
+    } else if (settled.outcome === "failed") {
+      announce({ severity: "error", text: describeApiError(settled.error) });
+    }
   };
 
   // Defined only once the read has settled, which is what the render branches on below.
@@ -1344,7 +1386,12 @@ export default function EventDetail() {
                 these scans have no student, so they cannot be rows in either, and reading them
                 anywhere but directly beneath the attendance they are missing from would make them
                 look like a separate system rather than the same event. */}
-            <UnresolvedScansPanel read={scansRead} onRetry={scans.reload} />
+            <UnresolvedScansPanel
+              read={scansRead}
+              onRetry={scans.reload}
+              onExport={() => void exportScans.run().then(saveExport)}
+              exporting={exportScans.status === "running"}
+            />
 
             {canWriteAttendance && event.status === EVENT_STATUS.Open && (
               <Card sx={{ mb: 3, bgcolor: "#fff8e1" }}>
@@ -1552,6 +1599,29 @@ export default function EventDetail() {
                   Mark present by hand
                 </Button>
               )}
+
+              {/* Exports what the grid is filtered to *right now* — the settled filters, so a box still
+                  being typed into is not in the file until it is on the screen. Not gated beyond what
+                  the grid is: the route's own `attendance.read` refusal is announced as an error. The
+                  `aria-label` differs from the scans button's so a screen-reader user can tell the two
+                  exports apart, and it starts with the visible text (WCAG 2.5.3, label in name). */}
+              <Button
+                size="small"
+                variant="outlined"
+                startIcon={
+                  exportAttendance.status === "running" ? (
+                    <CircularProgress size={16} aria-hidden />
+                  ) : (
+                    <DownloadIcon />
+                  )
+                }
+                aria-label="Export CSV (live attendance)"
+                aria-busy={exportAttendance.status === "running"}
+                disabled={exportAttendance.status === "running"}
+                onClick={() => void exportAttendance.run().then(saveExport)}
+              >
+                {exportAttendance.status === "running" ? "Exporting…" : "Export CSV"}
+              </Button>
 
               {event.issuesCertificates && (
                 <>

@@ -1,9 +1,11 @@
 import {
   Alert,
   Box,
+  Button,
   Card,
   CardContent,
   Chip,
+  CircularProgress,
   Stack,
   Table,
   TableBody,
@@ -14,6 +16,7 @@ import {
   Typography,
 } from "@mui/material";
 import HelpOutlineIcon from "@mui/icons-material/HelpOutline";
+import DownloadIcon from "@mui/icons-material/Download";
 import { describeScanReason } from "../scanReasons";
 import type { EventScanLog } from "../types";
 import { EmptyState, ErrorState, LoadingState } from "./ResourceStates";
@@ -40,9 +43,14 @@ export type ScanLogRead =
 export default function UnresolvedScansPanel({
   read,
   onRetry,
+  onExport,
+  exporting,
 }: {
   read: ScanLogRead;
   onRetry: () => void;
+  /** Downloads every unrecognised scan at the event as a CSV; the owner reports a failure. */
+  onExport: () => void;
+  exporting: boolean;
 }) {
   return (
     <Card variant="outlined" sx={{ mt: 3 }}>
@@ -61,6 +69,20 @@ export default function UnresolvedScansPanel({
           >
             <HelpOutlineIcon fontSize="small" color="action" aria-label="What is this?" />
           </Tooltip>
+          {/* Beside the heading, always present: the export is a separate file from the attendance
+              one and its row count is the scans' own, so it must not look like part of the grid's. */}
+          <Button
+            size="small"
+            variant="outlined"
+            sx={{ ml: "auto" }}
+            startIcon={exporting ? <CircularProgress size={16} aria-hidden /> : <DownloadIcon />}
+            aria-label="Export CSV (unrecognised scans)"
+            aria-busy={exporting}
+            disabled={exporting}
+            onClick={onExport}
+          >
+            {exporting ? "Exporting…" : "Export CSV"}
+          </Button>
         </Stack>
 
         {read.status === "loading" && <LoadingState label="Loading unrecognised scans" />}

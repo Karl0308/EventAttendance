@@ -863,6 +863,162 @@
         ]
       }
     },
+    "/api/v1/attendance/export.csv": {
+      "get": {
+        "tags": [
+          "Attendance"
+        ],
+        "summary": "`GET /attendance/export.csv` — the Live Attendance grid as a CSV: every row `GET /attendance`\r\n             would list for this event and these filters, across all pages, in the same order.",
+        "description": "\r\n\r\n  <b>Same filter, same order, same refusals as `GET /attendance`</b> — the parameters, their\r\n             length limits and the 400 bodies (`FragmentUnusable`, `UnknownPersonType`) are that route's,\r\n             through the same code, so the file is the grid's rows and nothing else. `eventId` is required\r\n             here: the export is of one event's Live Attendance.\r\n             \r\n\r\n\r\n  <b>One query, not a page walk</b>, and the file is built in full before the first byte is sent. On an\r\n             `Open` event taps keep landing, and walking pages would skip or repeat rows as they do; a single\r\n             read cannot. Building first also means a failure is an error status, never a 200 with a truncated\r\n             file that looks complete — a few MB for a 21,500-row all-campus event.\r\n             \r\n\r\n\r\n             Columns are the grid's: `Type, ID No., Name, Check-in (PHT), [Time Out (PHT)], Status, Method`,\r\n             Time Out only on a `TimeInOut` event. <b>Times are Philippine time</b> (UTC+08:00), date and\r\n             time to the second. UTF-8 with a BOM, every cell quoted, a cell starting `=`, `+`,\r\n             `-`, `@`, tab or CR prefixed with `'`, `Cache-Control: no-store`, named\r\n             `EAMS-live-attendance-{startDate}-{eventId}.csv` (start date in Manila).\r\n             ",
+        "parameters": [
+          {
+            "name": "eventId",
+            "in": "query",
+            "description": "The event. Required.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "personType",
+            "in": "query",
+            "description": "`Student` or `Personnel`, as on `GET /attendance`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "studentNumber",
+            "in": "query",
+            "description": "A fragment of the attendee's number, as on `GET /attendance`.",
+            "schema": {
+              "maxLength": 50,
+              "minLength": 0,
+              "type": "string"
+            }
+          },
+          {
+            "name": "studentName",
+            "in": "query",
+            "description": "A fragment of the attendee's name, as on `GET /attendance`.",
+            "schema": {
+              "maxLength": 302,
+              "minLength": 0,
+              "type": "string"
+            }
+          },
+          {
+            "name": "cardUid",
+            "in": "query",
+            "description": "A fragment of the tapping card's serial, as on `GET /attendance`.",
+            "schema": {
+              "maxLength": 256,
+              "minLength": 0,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The CSV file, as an attachment. A header row alone when nothing matched.",
+            "content": {
+              "text/csv; charset=utf-8": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`eventId` missing (`code: \"EventIdRequired\"`), or any refusal `GET /attendance` makes.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No token, or an expired one.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but without `attendance.read`.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such event in the caller's school, or it is soft-deleted.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/attendance/tap": {
       "post": {
         "tags": [
@@ -6003,6 +6159,105 @@
               "text/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EventScanLogDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No token, or an expired one.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but without `events.read`.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such event in this tenant.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/events/{id}/scans/export.csv": {
+      "get": {
+        "tags": [
+          "Events"
+        ],
+        "summary": "`GET /events/{id}/scans/export.csv` - the \"Unrecognised scans\" table as a CSV.",
+        "description": "\r\n\r\n  <b>The same scans as `GET /events/{id}/scans`</b>, from the same read, in its order (most\r\n             recent first), every one of them - the separate export the event page offers beside the attendance\r\n             one, under the same `events.read`. Bearer only.\r\n             \r\n\r\n\r\n             Columns: `Card, Scanned (PHT), Recorded (PHT), Outcome, Reason, Device said`. Times are\r\n             Philippine time (UTC+08:00), date and time to the second. Card serials are written as stored, leading\r\n             zeros included, in a quoted text cell. UTF-8 with a BOM, every cell quoted and formula-neutralised,\r\n             `Cache-Control: no-store`, named `EAMS-unrecognised-scans-{startDate}-{eventId}.csv`\r\n             (start date in Manila).\r\n             ",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The event.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The CSV file, as an attachment. A header row alone when there were no such scans.",
+            "content": {
+              "text/csv; charset=utf-8": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
                 }
               }
             }

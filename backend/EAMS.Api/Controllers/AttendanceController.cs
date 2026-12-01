@@ -2,6 +2,7 @@
 using EAMS.Api.Authorization;
 using EAMS.Api.OpenApi;
 using EAMS.Api.RateLimiting;
+using EAMS.Api.Reports;
 using EAMS.Application.Abstractions;
 using EAMS.Application.Dtos;
 using EAMS.Domain;
@@ -165,6 +166,106 @@ public class AttendanceController : ControllerBase
         [FromQuery] int? page, [FromQuery] int? pageSize,
         CancellationToken ct)
     {
+        if (RefuseSearch(personType, cardUid, out var canonicalPersonType) is { } refused) return refused;
+
+        return Ok(await _attendance.ListAsync(
+            eventId, studentId, status, PageRequest.From(page, pageSize),
+            new AttendanceListSearch(studentNumber, studentName, cardUid, canonicalPersonType), ct));
+    }
+
+    /// <summary>
+    /// <c>GET /attendance/export.csv</c> — the Live Attendance grid as a CSV: every row <c>GET /attendance</c>
+    /// would list for this event and these filters, across all pages, in the same order.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Same filter, same order, same refusals as <c>GET /attendance</c></b> — the parameters, their
+    /// length limits and the 400 bodies (<c>FragmentUnusable</c>, <c>UnknownPersonType</c>) are that route's,
+    /// through the same code, so the file is the grid's rows and nothing else. <c>eventId</c> is required
+    /// here: the export is of one event's Live Attendance.
+    /// </para>
+    ///
+    /// <para>
+    /// <b>One query, not a page walk</b>, and the file is built in full before the first byte is sent. On an
+    /// <c>Open</c> event taps keep landing, and walking pages would skip or repeat rows as they do; a single
+    /// read cannot. Building first also means a failure is an error status, never a 200 with a truncated
+    /// file that looks complete — a few MB for a 21,500-row all-campus event.
+    /// </para>
+    ///
+    /// <para>
+    /// Columns are the grid's: <c>Type, ID No., Name, Check-in (PHT), [Time Out (PHT)], Status, Method</c>,
+    /// Time Out only on a <c>TimeInOut</c> event. <b>Times are Philippine time</b> (UTC+08:00), date and
+    /// time to the second. UTF-8 with a BOM, every cell quoted, a cell starting <c>=</c>, <c>+</c>,
+    /// <c>-</c>, <c>@</c>, tab or CR prefixed with <c>'</c>, <c>Cache-Control: no-store</c>, named
+    /// <c>EAMS-live-attendance-{startDate}-{eventId}.csv</c> (start date in Manila).
+    /// </para>
+    /// </remarks>
+    /// <param name="eventId">The event. Required.</param>
+    /// <param name="personType"><c>Student</c> or <c>Personnel</c>, as on <c>GET /attendance</c>.</param>
+    /// <param name="studentNumber">A fragment of the attendee's number, as on <c>GET /attendance</c>.</param>
+    /// <param name="studentName">A fragment of the attendee's name, as on <c>GET /attendance</c>.</param>
+    /// <param name="cardUid">A fragment of the tapping card's serial, as on <c>GET /attendance</c>.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <response code="200">The CSV file, as an attachment. A header row alone when nothing matched.</response>
+    /// <response code="400">
+    /// <c>eventId</c> missing (<c>code: "EventIdRequired"</c>), or any refusal <c>GET /attendance</c> makes.
+    /// </response>
+    /// <response code="401">No token, or an expired one.</response>
+    /// <response code="403">Signed in, but without <c>attendance.read</c>.</response>
+    /// <response code="404">No such event in the caller's school, or it is soft-deleted.</response>
+    [HttpGet("export.csv")]
+    [Authorize(AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme, Policy = EamsPermissions.AttendanceRead)]
+    [HasPermissionNotEnforced(EamsPermissions.AttendanceRead)]
+    [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK, LiveAttendanceCsv.ContentType)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> ExportCsv(
+        [FromQuery] Guid? eventId,
+        [FromQuery] string? personType,
+        [FromQuery][StringLength(AttendanceListSearch.StudentNumberMaxLength)] string? studentNumber,
+        [FromQuery][StringLength(AttendanceListSearch.StudentNameMaxLength)] string? studentName,
+        [FromQuery][StringLength(AttendanceListSearch.CardUidMaxLength)] string? cardUid,
+        CancellationToken ct)
+    {
+        if (eventId is not { } id)
+        {
+            var problem = ProblemDetailsFactory.CreateProblemDetails(
+                HttpContext, statusCode: StatusCodes.Status400BadRequest,
+                title: "That attendance export cannot be run.",
+                detail: "eventId is required: the export is one event's Live Attendance.");
+            problem.Extensions[ErrorCodeProperty] = EventIdRequiredCode;
+            return StatusCode(StatusCodes.Status400BadRequest, problem);
+        }
+
+        if (RefuseSearch(personType, cardUid, out var canonicalPersonType) is { } refused) return refused;
+
+        // Existence and tenancy through the ordinary filtered read, so another school's event is a 404 like
+        // every other event read rather than an empty file that implies it exists.
+        var ev = await _events.GetAsync(id, ct);
+        if (ev is null) return NotFound();
+
+        var rows = await _attendance.ListForExportAsync(
+            id, new AttendanceListSearch(studentNumber, studentName, cardUid, canonicalPersonType), ct);
+
+        // A snapshot of attendance that names people, and keeps moving while the event is open.
+        Response.Headers.CacheControl = NoStore;
+        return File(LiveAttendanceCsv.Write(ev.AttendanceMode, rows), LiveAttendanceCsv.ContentType,
+            LiveAttendanceCsv.FileNameFor(ev));
+    }
+
+    /// <summary><c>GET /attendance/export.csv</c>'s refusal of a request without <c>eventId</c>.</summary>
+    internal const string EventIdRequiredCode = "EventIdRequired";
+
+    /// <summary>
+    /// The two search refusals an attribute cannot state, shared by <c>GET /attendance</c> and its CSV export
+    /// so the two can never accept different searches. Null when the search can run.
+    /// </summary>
+    private ObjectResult? RefuseSearch(string? personType, string? cardUid, out string? canonicalPersonType)
+    {
+        canonicalPersonType = null;
+
         // The lengths are the attributes' (a validation ProblemDetails, before any work — the notes
         // precedent below). This is the one rule an attribute cannot state: '-' is short enough and
         // still unusable, because it normalizes to "" and Contains("") matches every carded row. Same
@@ -183,7 +284,6 @@ public class AttendanceController : ControllerBase
         }
 
         // Refused, not ignored: a typo read as "both" would show students under a Personnel tab.
-        string? canonicalPersonType = null;
         if (!string.IsNullOrWhiteSpace(personType))
         {
             if (AttendeePersonType.TryNormalize(personType, out var canonical))
@@ -202,9 +302,7 @@ public class AttendanceController : ControllerBase
             }
         }
 
-        return Ok(await _attendance.ListAsync(
-            eventId, studentId, status, PageRequest.From(page, pageSize),
-            new AttendanceListSearch(studentNumber, studentName, cardUid, canonicalPersonType), ct));
+        return null;
     }
 
     /// <summary>

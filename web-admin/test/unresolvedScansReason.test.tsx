@@ -30,7 +30,14 @@ const logOf = (scans: EventScan[]): EventScanLog => ({
 });
 
 const show = (scans: EventScan[]) =>
-  render(<UnresolvedScansPanel read={{ status: "ready", log: logOf(scans) }} onRetry={() => {}} />);
+  render(
+    <UnresolvedScansPanel
+      read={{ status: "ready", log: logOf(scans) }}
+      onRetry={() => {}}
+      onExport={() => {}}
+      exporting={false}
+    />,
+  );
 
 describe("Unrecognised scans: the personnel-on-an-old-app reason (#706 F2-6)", () => {
   it("says 'Personnel card, tapped on an outdated app' for PersonnelClientNotCapable", () => {
